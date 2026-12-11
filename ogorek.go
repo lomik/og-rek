@@ -532,6 +532,20 @@ func (d *Decoder) loadString() error {
 	return nil
 }
 
+// MaxBinStringLen is the largest length a BINSTRING or BINUNICODE opcode may
+// declare, in bytes. The declared length comes from untrusted input and must
+// never be used as an allocation size: a five-byte body declaring 0xffffffff
+// used to reserve 4 GiB before a single payload byte was read, terminating
+// the process with an unrecoverable out-of-memory throw. The value matches the
+// 64 MiB per-frame cap of the common pickle listeners (e.g. carbon-clickhouse),
+// so a declared length above it can never be backed by real bytes anyway.
+const MaxBinStringLen = 64 << 20
+
+// binStringGrowChunk is the most loadBinString pre-allocates for a payload. The
+// buffer still grows as io.CopyN reads real bytes, so this only saves the
+// reallocations of a small string and never sizes anything from the wire.
+const binStringGrowChunk = 64 << 10
+
 func (d *Decoder) loadBinString() error {
 	var b [4]byte
 	_, err := io.ReadFull(d.r, b[:])
@@ -540,8 +554,17 @@ func (d *Decoder) loadBinString() error {
 	}
 	v := binary.LittleEndian.Uint32(b[:])
 
+	if v > MaxBinStringLen {
+		return fmt.Errorf("pickle: BINSTRING length %d exceeds %d bytes", v, MaxBinStringLen)
+	}
+
+	grow := int(v)
+	if grow > binStringGrowChunk {
+		grow = binStringGrowChunk
+	}
+
 	d.buf.Reset()
-	d.buf.Grow(int(v))
+	d.buf.Grow(grow)
 	_, err = io.CopyN(&d.buf, d.r, int64(v))
 	if err != nil {
 		return err
@@ -609,6 +632,12 @@ func (d *Decoder) loadBinUnicode() error {
 			return err
 		}
 		length = length | (int32(t) << uint(8*i))
+	}
+	// Same rule as loadBinString, see MaxBinStringLen. The sign check matters:
+	// length is an int32 assembled from four bytes, and a high-bit length
+	// would otherwise decode as negative and slip through.
+	if length < 0 || length > MaxBinStringLen {
+		return fmt.Errorf("pickle: BINUNICODE length %d exceeds %d bytes", length, MaxBinStringLen)
 	}
 	rawB := []byte{}
 	for z := 0; int32(z) < length; z++ {
