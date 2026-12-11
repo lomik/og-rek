@@ -2,7 +2,9 @@ package ogórek
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/hex"
+	"fmt"
 	"io"
 	"math/big"
 	"reflect"
@@ -372,5 +374,48 @@ func BenchmarkEncode(b *testing.B) {
 		if err != nil {
 			b.Fatal(err)
 		}
+	}
+}
+
+// TestBinStringAllocationCap: the BINSTRING/BINUNICODE length is untrusted
+// input and must not size an allocation. A five-byte body declaring 0xffffffff
+// used to reserve 4 GiB before reading anything; it must decode-error instead.
+func TestBinStringAllocationCap(t *testing.T) {
+	// 'T' (BINSTRING) + little-endian 0xffffffff, no payload bytes.
+	dec := NewDecoder(bytes.NewBufferString("\x54\xff\xff\xff\xff"))
+	_, err := dec.Decode()
+	if err == nil {
+		t.Fatal("Decode accepted a BINSTRING length of 0xffffffff")
+	}
+	if !strings.Contains(err.Error(), "BINSTRING length 4294967295") {
+		t.Errorf("Decode error = %v, want a BINSTRING length rejection", err)
+	}
+
+	// 'X' (BINUNICODE) + little-endian 0xffffffff: the int32 sign bit must be
+	// rejected the same way instead of decoding as a negative (empty) string.
+	dec = NewDecoder(bytes.NewBufferString("\x58\xff\xff\xff\xff"))
+	_, err = dec.Decode()
+	if err == nil {
+		t.Fatal("Decode accepted a BINUNICODE length of 0xffffffff")
+	}
+	if !strings.Contains(err.Error(), "BINUNICODE length -1") {
+		t.Errorf("Decode error = %v, want a BINUNICODE length rejection", err)
+	}
+
+	// A legitimate 1 MiB BINSTRING still decodes byte for byte.
+	name := strings.Repeat("n", 1<<20)
+	var msg bytes.Buffer
+	msg.WriteByte('T')
+	var lb [4]byte
+	binary.LittleEndian.PutUint32(lb[:], uint32(len(name)))
+	msg.Write(lb[:])
+	msg.WriteString(name)
+	msg.WriteByte('.')
+	v, err := NewDecoder(&msg).Decode()
+	if err != nil {
+		t.Fatalf("Decode of a 1 MiB BINSTRING: %v", err)
+	}
+	if s, ok := v.(string); !ok || s != name {
+		t.Fatalf("decode: got a %d-byte value, want the %d-byte name", len(fmt.Sprintf("%v", v)), len(name))
 	}
 }
